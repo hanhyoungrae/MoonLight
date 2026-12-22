@@ -5,6 +5,7 @@
   var K_PROG = "dalmuri-prog-v1";
   var PAGE = document.documentElement.getAttribute("data-page") || "pc";
   var FLOORS = 10, CLEAR_BONUS = 500, REPLAY_CASH_MAX = 100, REPLAY_CASH_RATE = 0.2;
+  var RANK_REFRESH = 15000, RANK_UNAVAILABLE_RETRY = 60000;
   // 점수표 (기획서 4장). 바꾸면 이 표만 고치면 돼요.
   var KILL = { slime: 10, bat: 8, ghost: 15, skull: 25, mage: 25, golem: 100, king: 1000, queen: 1200 };
   var MAT = { herb: 2, scrap: 3, cloth: 3, dust: 5 };
@@ -32,7 +33,13 @@
     p.c = p.c.filter(function (f) { return f >= 1 && f <= FLOORS; }).sort(function (a, b) { return a - b; });
     return p;
   }
-  function save() { try { localStorage.setItem(K_PROG, JSON.stringify(P)); } catch (e) {} }
+  function save() {
+    if (A && A.ownsSession && !A.ownsSession()) return;
+    try {
+      localStorage.setItem(K_PROG, JSON.stringify(P));
+      if (A && A.markPending) A.markPending();
+    } catch (e) {}
+  }
   function prog() { if (!P) P = load(); return P; }
   function isCleared(f) { return prog().c.indexOf(f) >= 0; }
 
@@ -45,19 +52,19 @@
     return true;
   }
   function st(w) { if (w.__scf !== w.floor) { w.__scf = w.floor; w.__sc = 0; } return w; }
-  var dirtyT = 0;
-  function touch(w) {
-    P = prog(); P.cur = { f: w.floor, sc: w.__sc | 0 };
-    if (!dirtyT) dirtyT = setTimeout(function () { dirtyT = 0; save(); }, 2000);
+  // 진행 중 점수는 메모리에 두고 게임의 체크포인트와 함께 로컬에 저장해요.
+  function add(w, n) {
+    if (!scoring(w)) return;
+    st(w); w.__sc += n;
+    showScore(w);
   }
-  function add(w, n) { if (!scoring(w)) return; st(w); w.__sc += n; touch(w); showScore(w); }
 
   var RK = window.__RK = {
     // ----- 게임 코드에서 부르는 훅 -----
     kill: function (w, e) { add(w, KILL[e && e.type] || 0); },
     mat: function (w, id, n) { add(w, (MAT[id] || 0) * (n | 0)); },
     cash: function (w, v) { add(w, COIN * Math.max(0, Math.round(v || 0))); },
-    fresh: function (w) { w.__scf = w.floor; w.__sc = 0; P = prog(); P.cur = null; showScore(w); },
+    fresh: function (w) { w.__scf = w.floor; w.__sc = 0; P = prog(); P.cur = null; save(); showScore(w); },
     restored: function (w) {                      // 이어서 하기: 저장해 둔 이 층의 점수를 되살려요
       var p = prog();
       w.__scf = w.floor; w.__sc = p.cur && p.cur.f === w.floor ? (p.cur.sc | 0) : 0;
@@ -94,18 +101,24 @@
       if (score > (Number(p.s[f - 1]) || 0)) p.s[f - 1] = score;
       if (win && p.c.indexOf(f) < 0) { p.c.push(f); p.c.sort(function (a, b) { return a - b; }); }
       p.cur = null; w.__sc = 0;
-      clearTimeout(dirtyT); dirtyT = 0; save();
-      cache = {};                                    // 순위표를 새로 받아요
-      if (A && A.syncSoon) A.syncSoon(1200);
+      save();
+      if (A && A.syncSoon) A.syncSoon(300); // 정산 및 게임 저장이 끝난 뒤 전송해요
       showScore(w);
     },
     scoreOf: function (w) { return scoring(w) ? (st(w).__sc | 0) : -1; },
-    flush: function () {                            // 진행 중이던 층의 점수를 그 층의 최고 점수에 반영 (로그아웃·창 닫기 직전에만 불러요)
+    flush: function (savedRun) {                    // 게임 체크포인트, 서버 저장 및 종료 직전에 불러요
       var g = game(), w = g && g.world;
-      if (!w || !scoring(w)) return;
-      st(w);
+      if (!w || !scoring(w) || w.__scf !== w.floor) return;
       var p = prog(), i = w.floor - 1;
-      if (w.__sc > (Number(p.s[i]) || 0)) { p.s[i] = w.__sc; save(); }
+      if (i < 0 || i >= FLOORS) return;
+      if (w.__sc > (Number(p.s[i]) || 0)) p.s[i] = w.__sc;
+      if (savedRun) p.cur = { f: w.floor, sc: w.__sc | 0 };
+      save();
+    },
+    saved: function () {                            // 서버가 최고 점수를 저장했다고 응답한 뒤 갱신해요
+      for (var k in cache) cache[k].t = 0;
+      nextFetch = 0;
+      if (shown && !document.hidden) fetchTab(true);
     },
     prog: prog,
     isCleared: isCleared,
@@ -182,7 +195,8 @@
   var opener = document.createElement("button");
   opener.id = "rkopen"; opener.type = "button"; opener.textContent = "🏆 랭킹";
 
-  var tab = 0, cache = {}, fetching = false, shown = false, lastFetch = 0;
+  var tab = 0, cache = {}, fetching = false, shown = false, nextFetch = 0, refreshQueued = false;
+  var unavailableUntil = 0, unavailableMessage = "";
   function fmt(n) { return (Number(n) || 0).toLocaleString("ko-KR"); }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
   function label() { return tab === 0 ? "종합" : tab + "층"; }
@@ -193,15 +207,22 @@
     msgEl.hidden = true;
     if (!d) {
       body.innerHTML = "";
+      $("rkat").textContent = "";
       me.innerHTML = '<div class="t">나의 랭킹</div><div class="big">…</div>';
       return;
     }
     if (d.err) {
       body.innerHTML = "";
+      $("rkat").textContent = "";
       msgEl.hidden = false; msgEl.innerHTML = esc(d.err) + '<br><button type="button" id="rkretry">다시 불러오기</button>';
-      $("rkretry").onclick = function () { delete cache[tab]; fetchTab(true); };
+      $("rkretry").onclick = function () { delete cache[tab]; fetchTab(true, true); };
       me.innerHTML = '<div class="t">나의 랭킹</div><div class="big">-</div>';
       return;
+    }
+    if (d.warning) {
+      msgEl.hidden = false;
+      msgEl.innerHTML = esc(d.warning) + '<br><button type="button" id="rkretry">다시 불러오기</button>';
+      $("rkretry").onclick = function () { fetchTab(true, true); };
     }
     var id = A.session().id, html = "", inTop = false, i;
     for (i = 0; i < d.top.length; i++) {
@@ -222,22 +243,60 @@
       var gp = m.rank === 1 ? "1위예요! 🎉" : m.above != null ? "한 단계 위까지 " + fmt(Math.max(0, m.above - m.score) + 1) + "점" : "";
       me.innerHTML = '<div class="t">' + t + '</div><div class="big">' + m.rank + "<small>위</small></div><div class=\"sc\">" + fmt(m.score) + '점</div><div class="gp">' + gp + "</div>";
     }
-    $("rkat").textContent = d.at ? d.at.slice(11, 16) + " 기준" : "";
+    $("rkat").textContent = d.at ? d.at.slice(11, 19) + " 기준" : "";
   }
-  function fetchTab(force) {
-    if (!A || !A.rank) return;
+  function rankUnavailable(tabIndex) {
+    var previous = cache[tabIndex];
+    if (previous && !previous.err) {
+      previous.warning = unavailableMessage + " · 이전 순위를 표시해요";
+    } else {
+      cache[tabIndex] = { err: unavailableMessage, t: Date.now() };
+    }
+  }
+  function fetchTab(force, manual) {
+    if (!A || !A.rank || !shown || document.hidden) return;
+    if (!manual && Date.now() < unavailableUntil) {
+      rankUnavailable(tab);
+      nextFetch = unavailableUntil;
+      render();
+      return;
+    }
     var c = cache[tab];
-    if (c && !force && Date.now() - c.t < 60000) { render(); return; }
+    if (c && !force && Date.now() - c.t < RANK_REFRESH) { render(); return; }
     render();
-    if (fetching) return;
-    fetching = true; var want = tab;
+    if (fetching) {
+      refreshQueued = refreshQueued || force;
+      return;
+    }
+    fetching = true;
+    var want = tab;
     A.rank(want).then(function (r) {
-      fetching = false; lastFetch = Date.now();
-      if (r && r.ok) cache[want] = { top: r.top || [], me: r.me || {}, at: r.at, t: Date.now() };
-      else if (r && r.err === "session") { cache[want] = { err: "다른 곳에서 로그인했어요", t: Date.now() }; }
-      else cache[want] = { err: (r && r.msg) || "랭킹을 불러오지 못했어요", t: Date.now() - 50000 };
+      fetching = false;
+      nextFetch = Date.now() + RANK_REFRESH + Math.random() * 3000;
+      if (r && r.ok) {
+        var recovered = !!unavailableMessage;
+        unavailableUntil = 0;
+        unavailableMessage = "";
+        if (recovered) {
+          cache = {};
+          // 서버가 업데이트됐으면 구버전 서버에서 확인하지 못한 점수를 다시 보내요.
+          if (A.syncSoon) A.syncSoon(0);
+        }
+        cache[want] = { top: r.top || [], me: r.me || {}, at: r.at, t: Date.now() };
+      } else if (r && r.err === "rank_unavailable") {
+        unavailableMessage = r.msg;
+        unavailableUntil = Date.now() + RANK_UNAVAILABLE_RETRY + Math.random() * 3000;
+        nextFetch = unavailableUntil;
+        rankUnavailable(want);
+      } else if (r && r.err === "session") cache[want] = { err: "다른 곳에서 로그인했어요", t: Date.now() };
+      else if (cache[want] && !cache[want].err) {
+        cache[want].warning = "갱신 실패 · 이전 순위를 표시해요";
+        cache[want].t = Date.now();
+      } else cache[want] = { err: (r && r.msg) || "랭킹을 불러오지 못했어요", t: Date.now() };
       if (want === tab) render();
-      if (want !== tab) fetchTab();
+      var queued = refreshQueued;
+      refreshQueued = false;
+      if (shown && !document.hidden && (want !== tab || queued)) fetchTab(queued);
     });
   }
   function go(dn) { tab = (tab + dn + FLOORS + 1) % (FLOORS + 1); fetchTab(); }
@@ -271,11 +330,11 @@
     } else {
       root.classList.toggle("show", onTitle || play);
       $("rkpanel").style.display = onTitle ? "flex" : "none";
-      if (onTitle && !shown) { shown = true; fetchTab(); }
+      if (onTitle && !shown) { shown = true; fetchTab(true); }
       if (!onTitle && shown) shown = false;
-      if (onTitle && Date.now() - lastFetch > 60000) fetchTab(true);
       place();
     }
+    if (shown && !document.hidden && !fetching && Date.now() >= nextFetch) fetchTab(true);
     if (PAGE !== "mobile") { if (g.scene === "play" && g.world) showScore(g.world); else if (scoreEl) scoreEl.style.display = "none"; }
   }
   function hide() { root.classList.remove("show"); shown = false; }
@@ -335,6 +394,7 @@
     opener.onclick = function () { root.classList.add("show"); shown = true; fetchTab(true); };
     root.addEventListener("keydown", function (e) { e.stopPropagation(); });
     setInterval(tick, 200);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden && shown) fetchTab(true); });
     window.addEventListener("resize", place);
     tick();
   }

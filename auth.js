@@ -7,7 +7,8 @@
   var KEYS = ["dalmuri-save-v1", "dalmuri-run-v1", "dalmuri-mp-v1", "dalmuri-stash-v1", "dalmuri-playtime-v1", "dalmuri-prog-v1"];
   var K_AUTH = "dalmuri-auth-v2", K_URL = "dalmuri-sheet-url", K_URLADM = "dalmuri-sheet-url-admin", K_OWNER = "dalmuri-owner",
       K_REV = "dalmuri-rev", K_PEND = "dalmuri-pending", K_LAST = "dalmuri-last-id", K_BACKUP = "dalmuri-backup-v1",
-      K_PT = "dalmuri-playtime-v1", K_PROG = "dalmuri-prog-v1", K_DEV = "dalmuri-device";
+      K_PT = "dalmuri-playtime-v1", K_PROG = "dalmuri-prog-v1", K_DEV = "dalmuri-device",
+      K_SENT = "dalmuri-sent-rev", K_RANK_PENDING = "dalmuri-rank-pending:";
   var SAVE_EVERY = 180000;                       // 플레이 중 자동 저장 간격 (3분)
   var ID_RE = /^[0-9가-힣]{2,10}$/, PIN_RE = /^[0-9]{4}$/;
   var $ = function (i) { return document.getElementById(i); };
@@ -60,7 +61,7 @@
     if (!hasLocal()) return;
     try { set(K_BACKUP, JSON.stringify({ at: new Date().toISOString(), owner: get(K_OWNER) || "", data: snapshot() })); } catch (e) {}
   }
-  function wipeLocal() { KEYS.forEach(del); del(K_PEND); del(K_REV); del(K_OWNER); }
+  function wipeLocal() { KEYS.forEach(del); del(K_PEND); del(K_REV); del(K_SENT); del(K_OWNER); }
 
   /* ====================================================================
      로그인 페이지
@@ -88,7 +89,7 @@
     if (!url()) msg("서버 주소가 설정되지 않았어요. 관리자에게 알려 주세요.");
     ($("da-id").value ? $("da-pw") : $("da-id")).focus();
   }
-  function merge(res) {                          // 서버가 아는 클리어한 층/점수를 이 브라우저 기록에 합쳐요 (줄어들지 않게)
+  function merge(res) {
     var p = prog(), c = {}, i;
     (p.c || []).concat(res.cleared || []).forEach(function (x) { x = x | 0; if (x >= 1 && x <= 10) c[x] = 1; });
     p.c = Object.keys(c).map(Number).sort(function (a, b) { return a - b; });
@@ -96,17 +97,52 @@
     for (i = 0; i < 10; i++) p.s[i] = Math.max(Number(p.s[i]) || 0, Number(res.scores && res.scores[i]) || 0);
     set(K_PROG, JSON.stringify(p));
   }
+  // 미전송 최고 점수는 계정별로 남겨 다른 사람이 이 기기를 써도 섞이지 않게 해요.
+  function rememberRanks(id) {
+    if (!id || get(K_OWNER) !== id) return;
+    var key = K_RANK_PENDING + id, old = parse(get(key)) || {}, p = prog();
+    var scores = [];
+    for (var i = 0; i < 10; i++) scores.push(Math.max(Number(p.s && p.s[i]) || 0, Number(old.scores && old.scores[i]) || 0));
+    var cleared = Array.from(new Set((p.c || []).concat(old.cleared || [])));
+    if (scores.some(function (score) { return score > 0; }) || cleared.length) {
+      set(key, JSON.stringify({ scores: scores, cleared: cleared }));
+    }
+  }
+  function hasNewRanks(pending, saved) {
+    return pending && ((pending.scores || []).some(function (score, i) {
+      return score > (Number(saved.scores && saved.scores[i]) || 0);
+    }) || (pending.cleared || []).some(function (floor) {
+      return (saved.cleared || []).indexOf(floor) < 0;
+    }));
+  }
+  function acknowledgeRanks(id, saved) {
+    // 예전 서버는 일반 저장 성공만 응답하고 랭킹 점수를 저장하지 않을 수 있어요.
+    if (!Array.isArray(saved.scores) || !Array.isArray(saved.cleared)) return;
+    var key = K_RANK_PENDING + id, pending = parse(get(key));
+    if (!hasNewRanks(pending, saved)) del(key);
+  }
   function adopt(res, id) {
     var owner = get(K_OWNER), pend = get(K_PEND) === "1";
-    var useLocal = !res.isNew && owner === id && pend && String(res.rev) === String(get(K_REV) || "0") && hasLocal();
+    if (owner) rememberRanks(owner);
+    var rev = String(res.rev || 0);
+    // 응답을 받지 못했더라도 서버 버전이 마지막으로 보낸 버전과 같으면 로컬 진행을 살릴 수 있어요.
+    var sameRevision = rev === String(get(K_REV) || "0") || rev === get(K_SENT);
+    var useLocal = !res.isNew && owner === id && pend && sameRevision && hasLocal();
     if (!useLocal) {
       if (hasLocal() && (owner !== id || pend)) backup();
       KEYS.forEach(del);
       if (res.data) Object.keys(res.data).forEach(function (k) { if (KEYS.indexOf(k) >= 0) set(k, String(res.data[k])); });
-      set(K_PEND, "0");
     }
     merge(res);
-    set(K_OWNER, id); set(K_REV, String(res.rev || 0)); set(K_LAST, id);
+    var pending = parse(get(K_RANK_PENDING + id));
+    if (hasNewRanks(pending, res)) {
+      merge(pending);
+      set(K_PEND, "1");
+    } else {
+      del(K_RANK_PENDING + id);
+      set(K_PEND, useLocal ? "1" : "0");
+    }
+    set(K_OWNER, id); set(K_REV, rev); del(K_SENT); set(K_LAST, id);
     login(res, id);
   }
   function login(res, id) {
@@ -132,13 +168,33 @@
       if (!res.ok) { msg(res.msg || "문제가 생겼어요"); if (res.err === "exists") $("da-t-in").focus(); return; }
       $("da-pw").value = ""; $("da-pw2").value = "";
       if (res.isNew && keptLocal) {
-        set(K_OWNER, id); set(K_REV, String(res.rev || 0)); set(K_LAST, id); set(K_PEND, "0");
+        set(K_OWNER, id); set(K_REV, String(res.rev || 0)); del(K_SENT); set(K_LAST, id); set(K_PEND, "0");
         merge(res); login(res, id);
       } else adopt(res, id);
     });
   }
   function validUrl(u) { return /^https?:\/\/\S+$/.test(u); }
-  function testUrl(u) { return api({ a: "ping" }, { url: u, timeout: 15000 }); }
+  function unknownRankRequest(res) {
+    return res && !res.ok && (res.err === "unknown_action" || /^알 수 없는 요청/.test(res.msg || ""));
+  }
+  function testUrl(u) {
+    return api({ a: "ping" }, { url: u, timeout: 15000 }).then(function (res) {
+      if (!res.ok || res.rankSupported === true) return res;
+      // 구버전의 ping은 성공해도 랭킹을 지원하지 않을 수 있어요. 로그인 정보 없이 확인해요.
+      return api({ a: "rank", tab: 0 }, { url: u, timeout: 15000 }).then(function (probe) {
+        if (unknownRankRequest(probe)) res.rankSupported = false;
+        else if (probe.ok || probe.err === "session") res.rankSupported = true;
+        return res;
+      });
+    });
+  }
+  function connectionMessage(res) {
+    if (res.rankSupported === false) return "연결됐지만 랭킹을 지원하지 않는 서버예요. Apps Script를 최신 버전으로 배포해 주세요.";
+    var info = "연결됐어요";
+    if (res.users != null) info += " · 등록된 계정 " + res.users + "개";
+    if (res.version) info += " · 서버 v" + res.version;
+    return info;
+  }
 
   /* ---------- PC / 모바일 선택 ---------- */
   function touchy() { try { return (navigator.maxTouchPoints || 0) > 0 && matchMedia("(pointer:coarse)").matches; } catch (e) { return false; } }
@@ -174,7 +230,7 @@
       var u = $("da-url").value.trim();
       if (!validUrl(u)) { msg("서버 주소(https://…/exec)를 입력해 주세요"); return; }
       msg("연결을 확인하고 있어요…", true);
-      testUrl(u).then(function (r) { r.ok ? msg("연결됐어요 · 등록된 계정 " + r.users + "개 · 서버 v" + (r.version || "?"), true) : msg(r.msg || "연결하지 못했어요"); });
+      testUrl(u).then(function (r) { r.ok ? msg(connectionMessage(r), r.rankSupported !== false) : msg(r.msg || "연결하지 못했어요"); });
     };
     $("da-saveurl").onclick = function () {
       var u = $("da-url").value.trim();
@@ -182,7 +238,7 @@
       msg("연결을 확인하고 있어요…", true);
       testUrl(u).then(function (r) {
         if (!r.ok) { msg((r.msg || "연결하지 못했어요") + " · 주소를 저장하지 않았어요"); return; }
-        set(K_URL, u); set(K_URLADM, "1"); msg("이 브라우저의 서버 주소를 바꿨어요", true);
+        set(K_URL, u); set(K_URLADM, "1"); msg(r.rankSupported === false ? connectionMessage(r) : "이 브라우저의 서버 주소를 바꿨어요", r.rankSupported !== false);
       });
     };
     $("da-defurl").onclick = function () { del(K_URL); del(K_URLADM); $("da-url").value = url(); msg("기본 주소로 되돌렸어요", true); };
@@ -194,7 +250,7 @@
   /* ====================================================================
      게임 페이지: 자동 저장 · 플레이 시간 · 로그아웃
      ==================================================================== */
-  var G = null, lastSnap = "", lastPush = 0, inflight = false, again = false, retryT = 0, stat = { t: "", bad: false }, kicked = false;
+  var G = null, lastSnap = "", lastPush = 0, inflight = null, queuedPush = null, retryT = 0, stat = { t: "", bad: false }, kicked = false, loggingOut = false;
   function modal(text, btn, cb) {
     $("dm-text").textContent = text;
     var b = $("dm-ok"); b.hidden = !btn; if (btn) { b.textContent = btn; b.onclick = cb; }
@@ -208,54 +264,144 @@
   }
   function nowStr() { var d = new Date(); return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }
   function sansPlay(sn) { var c = {}; for (var k in sn) if (k !== K_PT) c[k] = sn[k]; return JSON.stringify(c); }
-  function payload(a) { return { a: a, id: S.id, token: S.token, data: snapshot(), sum: summary(G) }; }
+  function ownsSession() {
+    var current = parse(get(K_AUTH));
+    return S && current && current.token === S.token && get(K_OWNER) === S.id;
+  }
+  function markPending() {
+    if (!ownsSession() || kicked) return;
+    set(K_PEND, "1");
+    rememberRanks(S.id);
+  }
+  function payload(a) {
+    var rev = Math.max(Date.now(), (Number(get(K_REV)) || 0) + 1, (Number(get(K_SENT)) || 0) + 1);
+    set(K_SENT, String(rev));
+    return { a: a, id: S.id, token: S.token, writeRev: rev, data: snapshot(), sum: summary(G) };
+  }
+  function checkpoint() {
+    var saved = false;
+    try { saved = G && G.saveRun && G.saveRun(); } catch (_) {}
+    if (!saved && window.__RK) window.__RK.flush(false);
+    markPending();
+  }
   function toLogin() { location.replace("index.html"); }
   function kick() {
-    if (kicked) return; kicked = true;
-    del(K_AUTH);
-    modal("다른 곳에서 로그인해서 이 화면은 로그아웃됐어요.", "로그인 화면으로", toLogin);
+    if (kicked) return;
+    if (ownsSession()) {
+      if (G && G.scene === "play" && G.pause) G.pause();
+      checkpoint();
+    }
+    kicked = true;
+    if (ownsSession()) del(K_AUTH);
+    modal("다른 곳에서 로그인해서 이 화면은 로그아웃됐어요. 이 기기의 미전송 점수는 다시 로그인할 때 복구해요.", "로그인 화면으로", toLogin);
+  }
+  function acknowledge(body, res) {
+    set(K_REV, String(Math.max(Number(get(K_REV)) || 0, Number(res.rev) || 0)));
+    acknowledgeRanks(body.id, res);
+    lastSnap = sansPlay(body.data);
+    lastPush = Date.now();
+    if (get(K_SENT) === String(body.writeRev) && lastSnap === sansPlay(snapshot())) {
+      set(K_PEND, "0");
+      setStat("☁ 저장됨 " + nowStr());
+    } else setStat("☁ 저장 대기 중");
+    if (res.rejectedFloors && res.rejectedFloors.length) {
+      setStat("☁ 저장됨 · " + res.rejectedFloors.join(", ") + "층 점수 제한 초과", true);
+    }
+    if (res.rankChanged && window.__RK) window.__RK.saved();
   }
   function push(reason) {
-    if (!S || !url() || kicked) return Promise.resolve();
-    if (inflight) { again = true; return Promise.resolve(); }
-    inflight = true; clearTimeout(retryT);
-    var sn = sansPlay(snapshot());
-    set(K_PEND, "1");
-    return api(payload("save")).then(function (res) {
-      inflight = false;
-      if (res.ok) {
-        set(K_REV, String(res.rev)); set(K_PEND, "0"); lastSnap = sn; lastPush = Date.now();
-        setStat("☁ 저장됨 " + nowStr());
-      } else if (res.err === "session") { kick(); }
-      else { setStat("☁ 저장 실패 · 다시 시도해요", true); retryT = setTimeout(function () { push("retry"); }, 15000); }
-      if (again) { again = false; push("again"); }
+    if (!S || !url() || kicked || loggingOut) return Promise.resolve();
+    if (!ownsSession()) { kick(); return Promise.resolve(); }
+    if (inflight) {
+      if (!queuedPush) queuedPush = inflight.then(function () {
+        queuedPush = null;
+        return push(reason);
+      });
+      return queuedPush;
+    }
+    clearTimeout(retryT);
+    clearTimeout(debT); debT = 0; dirtyAt = 0;
+    checkpoint();
+    var body = payload("save");
+    setStat("☁ 저장 중…");
+    inflight = api(body).then(function (res) {
+      inflight = null;
+      if (!ownsSession() || kicked) return;
+      if (res.ok && !res.stale) {
+        acknowledge(body, res);
+      } else if (res.err === "session") {
+        kick();
+      } else {
+        if (res.rev != null) set(K_REV, String(Math.max(Number(get(K_REV)) || 0, Number(res.rev) || 0)));
+        setStat("☁ 저장 실패 · 다시 시도해요", true);
+        if (!loggingOut) retryT = setTimeout(function () { push("retry"); }, 10000 + Math.random() * 5000);
+      }
     });
+    return inflight;
   }
-  var debT = 0;
-  function dirty(ms) { clearTimeout(debT); debT = setTimeout(function () { push("dirty"); }, ms || 3000); }
+  var debT = 0, dirtyAt = 0;
+  function dirty(ms) {
+    if (kicked || loggingOut) return;
+    markPending();
+    setStat("☁ 저장 대기 중");
+    var when = Date.now() + (ms == null ? 3000 : ms);
+    if (debT && dirtyAt <= when) return;
+    clearTimeout(debT); dirtyAt = when;
+    debT = setTimeout(function () { debT = 0; dirtyAt = 0; push("dirty"); }, Math.max(0, when - Date.now()));
+  }
   function beacon() {
-    if (!S || !url() || kicked) return;
-    try { G.saveRun && G.saveRun(); } catch (e) {}
-    try { window.__RK && window.__RK.flush(); } catch (e) {}   // 창을 닫을 때: 하던 층의 점수를 최고 점수에 반영
-    set(K_PEND, "1");
+    if (!S || !url() || kicked || loggingOut || !ownsSession()) return;
+    var wasPending = get(K_PEND) === "1";
+    checkpoint();
+    var sn = sansPlay(snapshot());
+    // visibilitychange와 pagehide가 연달아 발생할 때 같은 내용을 두 번 보내지 않아요.
+    if (sn === lastBeacon) return;
+    if (sn === lastSnap && !wasPending) { set(K_PEND, "0"); return; }
+    lastBeacon = sn;
     var body = JSON.stringify(payload("save"));
     try {
       if (!(navigator.sendBeacon && navigator.sendBeacon(url(), new Blob([body], { type: "text/plain;charset=UTF-8" })))) throw 0;
-    } catch (e) { try { fetch(url(), { method: "POST", body: body, keepalive: body.length < 60000 }); } catch (e2) {} }
+    } catch (e) { try { fetch(url(), { method: "POST", body: body, keepalive: body.length < 60000 }).catch(function () {}); } catch (e2) {} }
   }
+  var lastBeacon = "";
   function logout() {
     if (!S) { toLogin(); return; }
+    if (loggingOut) return;
     if (!confirm("로그아웃할까요? 지금까지의 진행은 스프레드시트에 저장돼요.")) return;
+    loggingOut = true;
+    if (G && G.scene === "play" && G.pause) G.pause();
+    clearTimeout(debT); debT = 0; dirtyAt = 0;
+    clearTimeout(retryT);
     modal("저장하고 있어요…");
-    try { G && G.saveRun && G.saveRun(); } catch (e) {}
-    try { window.__RK && window.__RK.flush(); } catch (e) {}   // 로그아웃: 하던 층의 점수를 최고 점수에 반영한 뒤 서버에 저장
-    api(payload("logout"), { timeout: 15000 }).then(function (res) {
-      if (res.ok || res.err === "session") {
-        if (res.ok) wipeLocal(); else { backup(); wipeLocal(); }
+    var logoutSnapshot;
+    // 진행 중인 저장이 끝난 뒤 마지막 스냅샷을 보내요.
+    Promise.resolve(inflight).then(function () {
+      if (kicked || !ownsSession()) return { ok: false, err: "session" };
+      checkpoint();
+      var body = payload("logout");
+      logoutSnapshot = sansPlay(body.data);
+      return api(body, { timeout: 25000 }).then(function (res) {
+        if (!ownsSession()) return { ok: false, err: "session" };
+        if (res.ok) acknowledgeRanks(body.id, res);
+        if (res.rev != null) set(K_REV, String(Math.max(Number(get(K_REV)) || 0, Number(res.rev) || 0)));
+        return res;
+      });
+    }).then(function (res) {
+      if (res.ok && ownsSession()) {
+        if (logoutSnapshot === sansPlay(snapshot())) wipeLocal();
+        else markPending();
         del(K_AUTH); location.replace("index.html");
-      } else if (confirm("서버에 저장하지 못했어요 (" + (res.msg || "") + ")\n그래도 로그아웃할까요? 이 브라우저에는 진행이 남아 있어서, 같은 계정으로 다시 로그인하면 이어서 올릴 수 있어요.")) {
+      } else if (res.err === "session" || !ownsSession()) {
+        // 최신 세션이 다른 기기에 있으면 현재 기기의 진행은 보존해요.
+        if (ownsSession()) { backup(); del(K_AUTH); }
+        location.replace("index.html");
+      } else if (confirm("서버에 저장하지 못했어요 (" + (res.msg || "") + ")\n그래도 로그아웃할까요? 미전송 기록은 이 브라우저에 남겨 두어요.")) {
         set(K_PEND, "1"); del(K_AUTH); location.replace("index.html");
-      } else unmodal();
+      } else {
+        loggingOut = false;
+        unmodal();
+        dirty(1000);
+      }
     });
   }
 
@@ -287,20 +433,45 @@
     var play = Number(get(K_PT)) || 0, last = performance.now();
     setInterval(function () {
       var now = performance.now(), dt = Math.min(5, (now - last) / 1000); last = now;
-      if (g.scene === "play") { play += dt; set(K_PT, String(Math.round(play * 10) / 10)); }
+      if (ownsSession() && g.scene === "play") { play += dt; set(K_PT, String(Math.round(play * 10) / 10)); }
     }, 1000);
     var origSave = g.save;                          // 층 클리어·구매 등으로 게임이 저장할 때 곧바로 시트에도
-    g.save = function () { var r = origSave.apply(this, arguments); dirty(); return r; };
+    g.save = function () {
+      if (!ownsSession()) return;
+      var r = origSave.apply(this, arguments);
+      dirty();
+      return r;
+    };
+    var origSaveRun = g.saveRun;
+    g.saveRun = function () {
+      if (!ownsSession()) return false;
+      var saved = origSaveRun.apply(this, arguments);
+      if (saved && window.__RK) window.__RK.flush(true);
+      if (saved) markPending();
+      return saved;
+    };
+    var origDropRun = g.dropRun;
+    g.dropRun = function () {
+      if (!ownsSession()) return;
+      var result = origDropRun.apply(this, arguments);
+      markPending();
+      return result;
+    };
     lastSnap = sansPlay(snapshot());
-    if (get(K_PEND) === "1") push("boot"); else setStat("☁ 연결됨");
+    lastPush = Date.now();
+    if (get(K_PEND) === "1" || get(K_RANK_PENDING + S.id)) push("boot"); else setStat("☁ 연결됨");
     setInterval(function () {                       // 20초마다 확인: 플레이 중에는 3분마다, 그 밖에 바뀐 게 있으면 바로
-      if (kicked || inflight) return;
+      if (kicked || inflight || loggingOut) return;
+      if (!ownsSession()) { kick(); return; }
       var since = Date.now() - lastPush;
       var changed = sansPlay(snapshot()) !== lastSnap;
-      if ((g.scene === "play" && since > SAVE_EVERY) || (changed && g.scene !== "play" && since > 15000)) push("tick");
+      if ((g.scene === "play" && since > SAVE_EVERY) || ((changed || get(K_PEND) === "1") && g.scene !== "play" && since > 15000)) push("tick");
     }, 20000);
     window.addEventListener("pagehide", beacon);
-    document.addEventListener("visibilitychange", function () { if (document.hidden) beacon(); });
+    window.addEventListener("storage", function (e) {
+      if ((e.key === K_AUTH || e.key === K_OWNER) && !ownsSession()) location.replace("index.html");
+    });
+    document.addEventListener("visibilitychange", function () { if (document.hidden) beacon(); else lastBeacon = ""; });
     if (window.__RK && window.__RK.start) window.__RK.start(g);
   }
 
@@ -317,12 +488,24 @@
     canDev: function () { return isDev(); },
     url: url,
     test: testUrl,
+    connectionMessage: connectionMessage,
     setUrl: function (u) { set(K_URL, u); set(K_URLADM, "1"); },
     syncNow: function () { return S ? push("manual") : Promise.resolve(); },
-    syncSoon: function (ms) { dirty(ms || 1500); },
+    syncSoon: function (ms) { dirty(ms == null ? 1500 : ms); },
+    markPending: markPending,
+    ownsSession: ownsSession,
     logout: logout,
     status: function () { return stat; },
-    rank: function (tab) { return S ? authed("rank", { tab: tab }) : Promise.resolve({ ok: false }); },
+    rank: function (tab) {
+      if (kicked || !ownsSession()) return Promise.resolve({ ok: false, err: "session" });
+      return authed("rank", { tab: tab }).then(function (res) {
+        if (res.err === "session") kick();
+        if (unknownRankRequest(res)) {
+          return { ok: false, err: "rank_unavailable", msg: "서버가 랭킹을 지원하지 않아요. 관리자에게 Apps Script 업데이트를 요청해 주세요." };
+        }
+        return res;
+      });
+    },
     devlist: function () { return authed("devlist", {}); },
     devgrant: function (target, on) { return authed("devgrant", { target: target, on: !!on }); },
     modal: modal, unmodal: unmodal,
