@@ -6,7 +6,7 @@
  */
 
 const CONFIG = {
-  VERSION: '2.0.0',
+  VERSION: '2.0.2',
   SHEET_NAME: '계정',
   RANK_SHEET: '랭킹',
   TZ: 'Asia/Seoul',
@@ -20,7 +20,6 @@ const CONFIG = {
   CHUNKS: 4,               // 저장 데이터를 나눠 담는 칸 수
   SCORE_CAP: 60000,        // 한 층에서 얻을 수 있는 점수 상한 (넘으면 저장하지 않아요, 플레이 테스트 뒤 조정)
   RANK_TOP: 10,            // 화면에 보여 줄 순위 수
-  RANK_CACHE_SEC: 60,      // 순위 결과를 이만큼(초) 보관해 재사용해요
   FLOORS: 10,
 };
 
@@ -47,20 +46,24 @@ function doGet() {
 }
 
 function doPost(e) {
-  // 저장·순위 조회는 잠금 없이 처리하고(본인 줄만 쓰고, 중복 로그인은 세션 토큰이 막아요),
-  // 줄을 새로 만들거나 권한을 바꾸는 요청만 한 번에 하나씩 처리해요.
+  // 세션과 계정 데이터를 바꾸는 요청끼리만 직렬화해요. 조회는 잠금 없이 처리해요.
   let req = {}, lock = null, out;
   try {
     req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (req.a === 'signup' || req.a === 'devgrant') {
-      lock = LockService.getScriptLock();
-      lock.waitLock(20000);
+    if (['signup', 'login', 'save', 'logout', 'devgrant'].includes(req.a)) {
+      const scriptLock = LockService.getScriptLock();
+      if (!scriptLock.tryLock(8000)) return json_(fail_('busy', '저장 서버가 바빠요. 잠시 뒤 다시 시도해 주세요'));
+      lock = scriptLock;
     }
     out = route_(req);
   } catch (err) {
     out = fail_('server', '서버 오류예요: ' + err.message);
   } finally {
-    if (lock) { try { lock.releaseLock(); } catch (_) {} }
+    if (lock) {
+      try { SpreadsheetApp.flush(); }
+      catch (err) { out = fail_('server', '시트 저장을 확인하지 못했어요: ' + err.message); }
+      finally { lock.releaseLock(); }
+    }
   }
   return json_(out);
 }
@@ -165,15 +168,17 @@ function login_(r) {
       : fail_('pw', '비밀번호가 달라요 (' + (CONFIG.MAX_FAILS - fails) + '번 더 틀리면 잠겨요)');
   }
 
+  let data = null;
+  const raw = readData_(v);
+  if (raw) {
+    try { data = JSON.parse(raw); }
+    catch (_) { return fail_('data', '저장 데이터를 읽을 수 없어요. 관리자에게 알려 주세요'); }
+  }
   const token = Utilities.getUuid();
   if (chk.legacy) sh.getRange(row, C.pw + 1).setNumberFormat('@').setValue(makePw_(pin)); // 시트에서 직접 바꾼 비밀번호는 암호화해 둬요
   sh.getRange(row, C.login + 1).setValue(now_());
   sh.getRange(row, C.fails + 1, 1, 2).setValues([[0, 0]]);
   sh.getRange(row, C.token + 1).setValue(token);
-
-  let data = null;
-  const raw = readData_(v);
-  if (raw) { try { data = JSON.parse(raw); } catch (_) { data = null; } }
 
   // 기존(v1) 사용자: 클리어한 층 정보가 없으면 기존 최고 층 아래를 클리어한 것으로 한 번 변환해요
   let cleared = parseList_(v[C.cleared]);
@@ -187,173 +192,127 @@ function login_(r) {
     role: role_(id, v[C.dev]), cleared: cleared, scores: scores };
 }
 
-/** 저장(logout=false) 또는 마지막 저장 후 세션 종료(logout=true). 잠금 없이 본인 줄만 써요. */
+/** 세션 검증과 저장은 doPost의 잠금 안에서 처리해요. */
 function save_(r, logout) {
   const id = normId_(r.id);
   const sh = sheet_();
   const row = findRow_(sh, id);
   if (!row) return fail_('nouser', '없는 아이디예요');
-  // 세션 확인과 점수 비교에 필요한 칸만 읽어요 (저장 데이터 4칸은 읽지 않아요)
-  const head = sh.getRange(row, 1, 1, C.rev + 1).getValues()[0];
-  if (!r.token || String(head[C.token]) !== String(r.token)) {
+  const values = sh.getRange(row, 1, 1, COLS.length).getValues()[0];
+  if (!r.token || String(values[C.token]) !== String(r.token)) {
     return fail_('session', '다른 곳에서 로그인해서 이 화면은 로그아웃됐어요');
   }
 
-  let rev = Number(head[C.rev]) || 0;
+  let rev = Number(values[C.rev]) || 0;
+  // 새 클라이언트는 요청을 만든 순서대로 증가하는 저장 버전을 보내요.
+  // 늦게 도착한 요청의 게임 데이터는 버리고, 최고 점수와 클리어 층만 합쳐요.
+  const writeRev = r.writeRev == null ? rev + 1 : Number(r.writeRev);
+  if (!Number.isSafeInteger(writeRev) || writeRev < 1) return fail_('bad', '잘못된 저장 버전이에요');
+  const stale = writeRev <= rev;
+  let rankChanged = false;
+  const rejectedFloors = [];
   if (r.data) {
     const str = JSON.stringify(r.data);
     if (str.length > CONFIG.CHUNK * CONFIG.CHUNKS) return fail_('big', '저장 데이터가 너무 커요');
     const s = r.sum || {}, m = s.mats || {};
-    sh.getRange(row, C.play + 1, 1, 7).setValues([[
-      n_(s.play) / 86400, str_(s.best, 80) || '기록 없음', n_(s.coins),
-      n_(m.herb), n_(m.scrap), n_(m.cloth), n_(m.dust),
-    ]]);
-    const chunks = [];
-    for (let i = 0; i < CONFIG.CHUNKS; i++) chunks.push(str.slice(i * CONFIG.CHUNK, (i + 1) * CONFIG.CHUNK));
-    sh.getRange(row, C.saved + 1).setValue(now_());
-    rev += 1;
-    sh.getRange(row, C.rev + 1).setValue(rev);
-    sh.getRange(row, C.data + 1, 1, CONFIG.CHUNKS).setValues([chunks]);
-    saveScores_(sh, row, s);
+    rankChanged = mergeScores_(values, s);
+    for (let f = 0; f < CONFIG.FLOORS; f++) {
+      if (n_(s.scores && s.scores[f]) > CONFIG.SCORE_CAP) rejectedFloors.push(f + 1);
+    }
+
+    if (!stale) {
+      values[C.play] = n_(s.play) / 86400;
+      values[C.best] = str_(s.best, 80) || '기록 없음';
+      values[C.coins] = n_(s.coins);
+      values[C.herb] = n_(m.herb);
+      values[C.scrap] = n_(m.scrap);
+      values[C.cloth] = n_(m.cloth);
+      values[C.dust] = n_(m.dust);
+      values[C.saved] = now_();
+      rev = writeRev;
+      values[C.rev] = rev;
+      for (let i = 0; i < CONFIG.CHUNKS; i++) {
+        values[C.data + i] = str.slice(i * CONFIG.CHUNK, (i + 1) * CONFIG.CHUNK);
+      }
+      if (logout) values[C.token] = '';
+      // 저장 본문, 버전, 최고 점수, 세션을 한 번의 쓰기로 반영해요.
+      sh.getRange(row, C.play + 1, 1, COLS.length - C.play).setValues([values.slice(C.play)]);
+    } else if (rankChanged) {
+      sh.getRange(row, C.floor1 + 1, 1, CONFIG.FLOORS + 3).setValues([values.slice(C.floor1)]);
+    }
+  } else if (logout && !stale) {
+    sh.getRange(row, C.token + 1).setValue('');
   }
-  if (logout) sh.getRange(row, C.token + 1).setValue('');
-  return { ok: true, rev: rev, savedAt: now_() };
+  if (logout && stale) return { ok: false, err: 'stale', rev: rev, msg: '더 최근 저장이 있어요. 다시 로그아웃해 주세요' };
+  return { ok: true, stale: stale, rev: rev, savedAt: values[C.saved], rankChanged: rankChanged, rejectedFloors: rejectedFloors };
 }
 
-/**
- * 층별 점수와 클리어한 층을 올려요. 값은 늘어나기만 하고(줄어들지 않아요), 층마다 상한을 넘으면 무시해요.
- * 점수 칸을 쓰는 건 점수가 오를 때뿐이라, 평소 저장은 '랭킹' 탭의 함수를 다시 계산하게 만들지 않아요.
- */
-function saveScores_(sh, row, s) {
-  const cur = sh.getRange(row, C.floor1 + 1, 1, CONFIG.FLOORS + 3).getValues()[0]; // 1~10층, 종합, 갱신 시각, 클리어
-  const next = [], old = [];
+/** 최고 점수는 최대값, 클리어한 층은 합집합으로 갱신해요. */
+function mergeScores_(values, s) {
   let changed = false, total = 0;
   for (let f = 0; f < CONFIG.FLOORS; f++) {
-    const o = n_(cur[f]);
-    let v = n_(s.scores && s.scores[f]);
-    if (v > CONFIG.SCORE_CAP) v = 0;   // 상한을 넘는 값은 조작으로 보고 올리지 않아요
-    if (v < o) v = o;
-    if (v > o) changed = true;
-    next.push(v); old.push(o); total += v;
+    const old = n_(values[C.floor1 + f]);
+    const submitted = n_(s.scores && s.scores[f]);
+    const next = Math.max(old, submitted <= CONFIG.SCORE_CAP ? submitted : 0);
+    if (next > old) changed = true;
+    values[C.floor1 + f] = next;
+    total += next;
   }
   if (changed) {
-    sh.getRange(row, C.floor1 + 1, 1, CONFIG.FLOORS + 2).setValues([next.concat([total, now_()])]);
-    // 내 순위 카드는 바로 새로 계산되게 (TOP 10 표는 짧게 캐시해 두고 재사용해요)
-    const keys = [], id = normId_(sh.getRange(row, 1).getValue());
-    for (let t = 0; t <= CONFIG.FLOORS; t++) keys.push('rkm:' + id + ':' + t);
-    CacheService.getScriptCache().removeAll(keys);
+    values[C.total] = total;
+    values[C.scoreAt] = now_();
   }
-  // 클리어한 층 (합집합으로만 늘어나요)
-  const set = {};
-  parseList_(cur[CONFIG.FLOORS + 2]).forEach(function (x) { set[x] = 1; });
-  let grew = false;
+  const cleared = new Set(parseList_(values[C.cleared]));
+  const before = cleared.size;
   (Array.isArray(s.cleared) ? s.cleared : []).forEach(function (x) {
     x = Math.floor(Number(x));
-    if (x >= 1 && x <= CONFIG.FLOORS && !set[x]) { set[x] = 1; grew = true; }
+    if (x >= 1 && x <= CONFIG.FLOORS) cleared.add(x);
   });
-  if (grew) {
-    const list = Object.keys(set).map(Number).sort(function (a, b) { return a - b; });
-    sh.getRange(row, C.cleared + 1).setValue(list.join(','));
+  if (cleared.size > before) {
+    values[C.cleared] = Array.from(cleared).sort(function (a, b) { return a - b; }).join(',');
   }
+  return changed || cleared.size > before;
 }
 
 /* ---------- 랭킹 ---------- */
 
-/** 탭 번호: 0 = 종합, 1~10 = 층별 */
+/** 탭 번호: 0 = 종합, 1~10 = 층별. TOP 10과 내 순위를 같은 점수 목록에서 계산해요. */
 function rank_(r) {
   const who = auth_(r);
   if (!who.ok) return who;
   const tab = Math.floor(Number(r.tab));
   if (!(tab >= 0 && tab <= CONFIG.FLOORS)) return fail_('bad', '알 수 없는 랭킹이에요');
-  const cache = CacheService.getScriptCache();
-
-  let top = null;
-  const k = 'rk2:' + tab;
-  const hit = cache.get(k);
-  if (hit) { try { top = JSON.parse(hit); } catch (_) { top = null; } }
-  if (!top) {
-    top = readTop_(tab);
-    cache.put(k, JSON.stringify(top), CONFIG.RANK_CACHE_SEC);
+  const list = computeRank_(tab);
+  const top = list.slice(0, CONFIG.RANK_TOP).map(function (x, i) {
+    return { r: i + 1, id: x.id, score: x.score };
+  });
+  let me = { rank: 0, score: 0 };
+  if (who.role) {
+    me = { excluded: true };
+  } else {
+    const i = list.findIndex(function (x) { return x.id === who.id; });
+    if (i >= 0) me = { rank: i + 1, score: list[i].score, above: i > 0 ? list[i - 1].score : null };
   }
-
-  const mk = 'rkm:' + who.id + ':' + tab;
-  let me = null;
-  const mhit = cache.get(mk);
-  if (mhit) { try { me = JSON.parse(mhit); } catch (_) { me = null; } }
-  if (!me) {
-    me = findMe_(who, tab);
-    cache.put(mk, JSON.stringify(me), CONFIG.RANK_CACHE_SEC);
-  }
-  return { ok: true, tab: tab, top: top.rows, via: top.via, me: me, at: now_() };
+  return { ok: true, tab: tab, top: top, via: 'script', me: me, at: now_() };
 }
 
 function scoreCol_(tab) { return tab === 0 ? C.total : C.floor1 + tab - 1; }
 
-/** '랭킹' 탭(시트 함수 결과)에서 위쪽 10줄만 읽어요. 함수가 동작하지 않으면 '계정' 탭에서 직접 계산해요. */
-function readTop_(tab) {
-  const rk = rankSheet_();
-  if (rk) {
-    const vals = rk.getRange(2, tab * 3 + 1, CONFIG.RANK_TOP, 3).getValues();
-    const rows = [];
-    vals.forEach(function (v, i) {
-      if (v[0] !== '' && typeof v[0] === 'string' && v[0].charAt(0) !== '#') rows.push({ r: i + 1, id: v[0], score: n_(v[1]) });
-    });
-    if (rows.length || !hasScores_(tab)) return { rows: rows, via: 'sheet' };
-  }
-  const list = computeRank_(tab);
-  return { rows: list.slice(0, CONFIG.RANK_TOP).map(function (x, i) { return { r: i + 1, id: x.id, score: x.score }; }), via: 'script' };
-}
-
-function findMe_(who, tab) {
-  if (who.role) return { excluded: true };     // 개발자 권한이 있는 계정은 랭킹에서 제외
-  const rk = rankSheet_();
-  if (rk && hasScores_(tab)) {
-    const last = rk.getLastRow();
-    if (last >= 2) {
-      const col = tab * 3 + 1;
-      const f = rk.getRange(2, col, last - 1, 1).createTextFinder(who.id).matchEntireCell(true).findNext();
-      if (f) {
-        const rr = f.getRow(), rank = rr - 1;
-        const sc = n_(rk.getRange(rr, col + 1).getValue());
-        const above = rank > 1 ? n_(rk.getRange(rr - 1, col + 1).getValue()) : null;
-        return { rank: rank, score: sc, above: above };
-      }
-      if (rk.getRange(2, col).getValue() !== '') return { rank: 0, score: 0 };  // 아직 이 탭에 점수가 없어요
-    }
-  }
-  const list = computeRank_(tab);
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === who.id) return { rank: i + 1, score: list[i].score, above: i > 0 ? list[i - 1].score : null };
-  }
-  return { rank: 0, score: 0 };
-}
-
-/** 함수가 없을 때를 위한 대비: 아이디·권한·점수·시각 열만 읽어서 정렬해요 (저장 데이터는 읽지 않아요) */
+/** 계정 시트의 점수 열을 직접 읽어 수식 재계산 지연을 피하고 저장 데이터는 조회하지 않아요. */
 function computeRank_(tab) {
   const sh = sheet_();
   const n = sh.getLastRow() - 1;
   if (n < 1) return [];
-  const ids = sh.getRange(2, 1, n, 1).getValues();
-  const dev = sh.getRange(2, C.dev + 1, n, 1).getValues();
-  const sc = sh.getRange(2, scoreCol_(tab) + 1, n, 1).getValues();
-  const at = sh.getRange(2, C.scoreAt + 1, n, 1).getValues();
+  const ids = sh.getRange(2, C.id + 1, n, 1).getValues();
+  const scores = sh.getRange(2, C.dev + 1, n, C.scoreAt - C.dev + 1).getValues();
   const list = [];
   for (let i = 0; i < n; i++) {
-    const id = normId_(ids[i][0]), s = n_(sc[i][0]);
-    if (!id || s <= 0 || dev[i][0] !== '' || CONFIG.ADMIN_IDS.indexOf(id) >= 0) continue;
-    list.push({ id: id, score: s, at: String(at[i][0]) });
+    const id = normId_(ids[i][0]), s = n_(scores[i][scoreCol_(tab) - C.dev]);
+    if (!id || s <= 0 || scores[i][0] !== '' || CONFIG.ADMIN_IDS.indexOf(id) >= 0) continue;
+    list.push({ id: id, score: s, at: String(scores[i][C.scoreAt - C.dev]) });
   }
   list.sort(function (a, b) { return b.score - a.score || (a.at < b.at ? -1 : a.at > b.at ? 1 : 0); });
   return list;
-}
-
-function hasScores_(tab) {
-  const sh = sheet_();
-  const n = sh.getLastRow() - 1;
-  if (n < 1) return false;
-  const vals = sh.getRange(2, scoreCol_(tab) + 1, n, 1).getValues();
-  for (let i = 0; i < vals.length; i++) if (n_(vals[i][0]) > 0) return true;
-  return false;
 }
 
 /* ---------- 개발자 권한 ---------- */
@@ -388,9 +347,6 @@ function devgrant_(r) {
   } else if (!on && has) {
     sh.getRange(row, C.dev + 1).setValue('');
   }
-  const keys = [];
-  for (let t = 0; t <= CONFIG.FLOORS; t++) keys.push('rk2:' + t, 'rkm:' + target + ':' + t);
-  CacheService.getScriptCache().removeAll(keys);
   return { ok: true, subs: subs_(), max: CONFIG.MAX_SUBDEV };
 }
 
@@ -411,9 +367,9 @@ function auth_(r) {
   const sh = sheet_();
   const row = findRow_(sh, id);
   if (!row || !r.token) return fail_('session', '다시 로그인해 주세요');
-  const cells = sh.getRange(row, C.token + 1, 1, C.dev - C.token + 1).getValues()[0];
-  if (String(cells[0]) !== String(r.token)) return fail_('session', '다른 곳에서 로그인해서 이 화면은 로그아웃됐어요');
-  return { ok: true, id: id, row: row, role: role_(id, cells[C.dev - C.token]) };
+  const token = sh.getRange(row, C.token + 1).getValue();
+  if (String(token) !== String(r.token)) return fail_('session', '다른 곳에서 로그인해서 이 화면은 로그아웃됐어요');
+  return { ok: true, id: id, row: row, role: role_(id, sh.getRange(row, C.dev + 1).getValue()) };
 }
 
 /* ---------- 시트 준비 ---------- */
@@ -462,10 +418,6 @@ function upgradeSchema_(sh) {
 }
 
 /** '랭킹' 탭: 종합과 1~10층의 정렬된 순위를 시트 함수가 자동으로 계산해요 (개발자 권한 계정은 제외) */
-function rankSheet_() {
-  return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.RANK_SHEET);
-}
-
 function buildRankSheet_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let rk = ss.getSheetByName(CONFIG.RANK_SHEET);
