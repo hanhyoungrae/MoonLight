@@ -305,8 +305,8 @@
           say("연결을 확인하고 있어요…");
           A.test(u).then(function (r) {
             if (!r.ok) { say(r.msg || "연결하지 못했어요"); return; }
-            if (act === "sh-test") { say("연결됐어요 · 등록된 계정 " + r.users + "개 · 서버 v" + (r.version || "?")); return; }
-            A.setUrl(u); say("주소를 저장했어요 · 다시 로그인해 주세요");
+            if (act === "sh-test") { say(A.connectionMessage(r)); return; }
+            A.setUrl(u); say(r.rankSupported === false ? A.connectionMessage(r) : "주소를 저장했어요 · 다시 로그인해 주세요");
           });
           return;
         }

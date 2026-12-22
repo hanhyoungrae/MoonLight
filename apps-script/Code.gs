@@ -42,7 +42,7 @@ const PIN_RE = /^[0-9]{4}$/;          // 숫자 4자리
 /* ---------- 진입점 ---------- */
 
 function doGet() {
-  return json_({ ok: true, version: CONFIG.VERSION, msg: '달무리 서바이버 서버가 동작 중이에요.' });
+  return json_({ ok: true, version: CONFIG.VERSION, rankSupported: true, msg: '달무리 서바이버 서버가 동작 중이에요.' });
 }
 
 function doPost(e) {
@@ -72,7 +72,7 @@ function doPost(e) {
 function setup() { sheet_(); upgradeSchema_(); }
 
 /**
- * v1 → v2 업그레이드: 기존 계정 정보를 백업하고, 새 열을 만들고, 기존 사용자의 '클리어한 층'을 변환해요.
+ * v1 → v2 업그레이드: 기존 계정 정보를 백업하고, 새 열을 만들고, 기존 진행의 점수와 클리어한 층을 복구해요.
  * 편집기에서 한 번만 실행하세요. (여러 번 실행해도 이미 변환된 줄은 건드리지 않아요)
  */
 function migrate() {
@@ -88,9 +88,7 @@ function migrate() {
   for (let i = 0; i < n; i++) {
     const row = i + 2;
     const v = sh.getRange(row, 1, 1, COLS.length).getValues()[0];
-    if (String(v[C.cleared]) !== '') continue;
-    const cl = clearedFromData_(readData_(v));
-    if (cl.length) { sh.getRange(row, C.cleared + 1).setValue(cl.join(',')); done++; }
+    if (recoverSavedRanks_(sh, row, v)) done++;
   }
   return done;
 }
@@ -113,7 +111,7 @@ function route_(r) {
 
 function ping_() {
   const sh = sheet_();
-  return { ok: true, msg: '연결됐어요', version: CONFIG.VERSION, users: Math.max(0, sh.getLastRow() - 1), time: now_() };
+  return { ok: true, msg: '연결됐어요', version: CONFIG.VERSION, rankSupported: true, users: Math.max(0, sh.getLastRow() - 1), time: now_() };
 }
 
 function signup_(r) {
@@ -180,14 +178,10 @@ function login_(r) {
   sh.getRange(row, C.fails + 1, 1, 2).setValues([[0, 0]]);
   sh.getRange(row, C.token + 1).setValue(token);
 
-  // 기존(v1) 사용자: 클리어한 층 정보가 없으면 기존 최고 층 아래를 클리어한 것으로 한 번 변환해요
-  let cleared = parseList_(v[C.cleared]);
-  if (!cleared.length && String(v[C.cleared]) === '' && raw) {
-    cleared = clearedFromData_(raw);
-    if (cleared.length) sh.getRange(row, C.cleared + 1).setValue(cleared.join(','));
-  }
-  const scores = [];
-  for (let f = 0; f < CONFIG.FLOORS; f++) scores.push(n_(v[C.floor1 + f]));
+  // 이전 서버가 점수 열을 모르더라도 저장 본문에 남긴 기록은 복구해요.
+  recoverSavedRanks_(sh, row, v);
+  const cleared = parseList_(v[C.cleared]);
+  const scores = v.slice(C.floor1, C.floor1 + CONFIG.FLOORS).map(n_);
   return { ok: true, token: token, id: id, isNew: false, data: data, rev: Number(v[C.rev]) || 0,
     role: role_(id, v[C.dev]), cleared: cleared, scores: scores };
 }
@@ -244,7 +238,8 @@ function save_(r, logout) {
     sh.getRange(row, C.token + 1).setValue('');
   }
   if (logout && stale) return { ok: false, err: 'stale', rev: rev, msg: '더 최근 저장이 있어요. 다시 로그아웃해 주세요' };
-  return { ok: true, stale: stale, rev: rev, savedAt: values[C.saved], rankChanged: rankChanged, rejectedFloors: rejectedFloors };
+  return { ok: true, stale: stale, rev: rev, savedAt: values[C.saved], rankChanged: rankChanged, rejectedFloors: rejectedFloors,
+    scores: values.slice(C.floor1, C.floor1 + CONFIG.FLOORS).map(n_), cleared: parseList_(values[C.cleared]) };
 }
 
 /** 최고 점수는 최대값, 클리어한 층은 합집합으로 갱신해요. */
@@ -379,6 +374,7 @@ function sheet_() {
   let sh = ss.getSheetByName(CONFIG.SHEET_NAME);
   if (!sh) sh = ss.insertSheet(CONFIG.SHEET_NAME);
   if (sh.getLastRow() < 1) {
+    ensureColumns_(sh, COLS.length);
     const max = sh.getMaxRows();
     sh.getRange(1, 1, 1, COLS.length).setValues([COLS])
       .setFontWeight('bold').setBackground('#2a1f5c').setFontColor('#ffffff');
@@ -401,6 +397,7 @@ function sheet_() {
 function ensureSchema_(sh) {
   const cache = CacheService.getScriptCache();
   if (cache.get('schema:' + CONFIG.VERSION)) return;
+  ensureColumns_(sh, COLS.length);
   const have = sh.getRange(1, C.cleared + 1).getValue();
   if (have !== COLS[C.cleared]) upgradeSchema_(sh);
   cache.put('schema:' + CONFIG.VERSION, '1', 21600);
@@ -409,6 +406,7 @@ function ensureSchema_(sh) {
 function upgradeSchema_(sh) {
   sh = sh || SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.SHEET_NAME);
   if (!sh) return;
+  ensureColumns_(sh, COLS.length);
   const max = sh.getMaxRows();
   sh.getRange(1, C.dev + 1, 1, COLS.length - C.dev).setValues([COLS.slice(C.dev)])
     .setFontWeight('bold').setBackground('#2a1f5c').setFontColor('#ffffff');
@@ -422,6 +420,7 @@ function buildRankSheet_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let rk = ss.getSheetByName(CONFIG.RANK_SHEET);
   if (!rk) rk = ss.insertSheet(CONFIG.RANK_SHEET);
+  ensureColumns_(rk, (CONFIG.FLOORS + 1) * 3);
   const A = "'" + CONFIG.SHEET_NAME + "'!";
   const L = function (c) { return colLetter_(c + 1); };
   for (let t = 0; t <= CONFIG.FLOORS; t++) {
@@ -433,6 +432,11 @@ function buildRankSheet_() {
     rk.getRange(2, col).setFormula(f);
   }
   rk.setFrozenRows(1);
+}
+
+function ensureColumns_(sh, required) {
+  const current = sh.getMaxColumns();
+  if (current < required) sh.insertColumnsAfter(current, required - current);
 }
 
 function colLetter_(n) {
@@ -463,6 +467,24 @@ function readData_(v) {
   let s = '';
   for (let i = 0; i < CONFIG.CHUNKS; i++) s += String(v[C.data + i] || '');
   return s;
+}
+
+/** 구버전 서버가 저장 본문에 보관한 층별 최고 점수를 점수 열에 복구해요. */
+function recoverSavedRanks_(sh, row, values) {
+  const raw = readData_(values);
+  if (!raw) return false;
+  let progress = {};
+  try {
+    const data = JSON.parse(raw);
+    const saved = data && data['dalmuri-prog-v1'];
+    if (saved) progress = typeof saved === 'string' ? JSON.parse(saved) : saved;
+  } catch (_) {}
+  if (!progress || typeof progress !== 'object') progress = {};
+  const cleared = Array.isArray(progress.c) ? progress.c.slice() : [];
+  if (String(values[C.cleared]) === '') cleared.push(...clearedFromData_(raw));
+  if (!mergeScores_(values, { scores: progress.s, cleared: cleared })) return false;
+  sh.getRange(row, C.floor1 + 1, 1, CONFIG.FLOORS + 3).setValues([values.slice(C.floor1)]);
+  return true;
 }
 
 /** 기존 저장 데이터의 최고 층 바로 아래까지를 클리어한 층으로 계산해요 */

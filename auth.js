@@ -104,7 +104,9 @@
     var scores = [];
     for (var i = 0; i < 10; i++) scores.push(Math.max(Number(p.s && p.s[i]) || 0, Number(old.scores && old.scores[i]) || 0));
     var cleared = Array.from(new Set((p.c || []).concat(old.cleared || [])));
-    set(key, JSON.stringify({ scores: scores, cleared: cleared }));
+    if (scores.some(function (score) { return score > 0; }) || cleared.length) {
+      set(key, JSON.stringify({ scores: scores, cleared: cleared }));
+    }
   }
   function hasNewRanks(pending, saved) {
     return pending && ((pending.scores || []).some(function (score, i) {
@@ -113,13 +115,15 @@
       return (saved.cleared || []).indexOf(floor) < 0;
     }));
   }
-  function acknowledgeRanks(id, submitted) {
+  function acknowledgeRanks(id, saved) {
+    // 예전 서버는 일반 저장 성공만 응답하고 랭킹 점수를 저장하지 않을 수 있어요.
+    if (!Array.isArray(saved.scores) || !Array.isArray(saved.cleared)) return;
     var key = K_RANK_PENDING + id, pending = parse(get(key));
-    if (!hasNewRanks(pending, submitted)) del(key);
+    if (!hasNewRanks(pending, saved)) del(key);
   }
   function adopt(res, id) {
     var owner = get(K_OWNER), pend = get(K_PEND) === "1";
-    if (pend) rememberRanks(owner);
+    if (owner) rememberRanks(owner);
     var rev = String(res.rev || 0);
     // 응답을 받지 못했더라도 서버 버전이 마지막으로 보낸 버전과 같으면 로컬 진행을 살릴 수 있어요.
     var sameRevision = rev === String(get(K_REV) || "0") || rev === get(K_SENT);
@@ -170,7 +174,27 @@
     });
   }
   function validUrl(u) { return /^https?:\/\/\S+$/.test(u); }
-  function testUrl(u) { return api({ a: "ping" }, { url: u, timeout: 15000 }); }
+  function unknownRankRequest(res) {
+    return res && !res.ok && (res.err === "unknown_action" || /^알 수 없는 요청/.test(res.msg || ""));
+  }
+  function testUrl(u) {
+    return api({ a: "ping" }, { url: u, timeout: 15000 }).then(function (res) {
+      if (!res.ok || res.rankSupported === true) return res;
+      // 구버전의 ping은 성공해도 랭킹을 지원하지 않을 수 있어요. 로그인 정보 없이 확인해요.
+      return api({ a: "rank", tab: 0 }, { url: u, timeout: 15000 }).then(function (probe) {
+        if (unknownRankRequest(probe)) res.rankSupported = false;
+        else if (probe.ok || probe.err === "session") res.rankSupported = true;
+        return res;
+      });
+    });
+  }
+  function connectionMessage(res) {
+    if (res.rankSupported === false) return "연결됐지만 랭킹을 지원하지 않는 서버예요. Apps Script를 최신 버전으로 배포해 주세요.";
+    var info = "연결됐어요";
+    if (res.users != null) info += " · 등록된 계정 " + res.users + "개";
+    if (res.version) info += " · 서버 v" + res.version;
+    return info;
+  }
 
   /* ---------- PC / 모바일 선택 ---------- */
   function touchy() { try { return (navigator.maxTouchPoints || 0) > 0 && matchMedia("(pointer:coarse)").matches; } catch (e) { return false; } }
@@ -206,7 +230,7 @@
       var u = $("da-url").value.trim();
       if (!validUrl(u)) { msg("서버 주소(https://…/exec)를 입력해 주세요"); return; }
       msg("연결을 확인하고 있어요…", true);
-      testUrl(u).then(function (r) { r.ok ? msg("연결됐어요 · 등록된 계정 " + r.users + "개 · 서버 v" + (r.version || "?"), true) : msg(r.msg || "연결하지 못했어요"); });
+      testUrl(u).then(function (r) { r.ok ? msg(connectionMessage(r), r.rankSupported !== false) : msg(r.msg || "연결하지 못했어요"); });
     };
     $("da-saveurl").onclick = function () {
       var u = $("da-url").value.trim();
@@ -214,7 +238,7 @@
       msg("연결을 확인하고 있어요…", true);
       testUrl(u).then(function (r) {
         if (!r.ok) { msg((r.msg || "연결하지 못했어요") + " · 주소를 저장하지 않았어요"); return; }
-        set(K_URL, u); set(K_URLADM, "1"); msg("이 브라우저의 서버 주소를 바꿨어요", true);
+        set(K_URL, u); set(K_URLADM, "1"); msg(r.rankSupported === false ? connectionMessage(r) : "이 브라우저의 서버 주소를 바꿨어요", r.rankSupported !== false);
       });
     };
     $("da-defurl").onclick = function () { del(K_URL); del(K_URLADM); $("da-url").value = url(); msg("기본 주소로 되돌렸어요", true); };
@@ -273,7 +297,7 @@
   }
   function acknowledge(body, res) {
     set(K_REV, String(Math.max(Number(get(K_REV)) || 0, Number(res.rev) || 0)));
-    acknowledgeRanks(body.id, body.sum);
+    acknowledgeRanks(body.id, res);
     lastSnap = sansPlay(body.data);
     lastPush = Date.now();
     if (get(K_SENT) === String(body.writeRev) && lastSnap === sansPlay(snapshot())) {
@@ -332,7 +356,7 @@
     var sn = sansPlay(snapshot());
     // visibilitychange와 pagehide가 연달아 발생할 때 같은 내용을 두 번 보내지 않아요.
     if (sn === lastBeacon) return;
-    if (sn === lastSnap && !wasPending) { set(K_PEND, "0"); acknowledgeRanks(S.id, summary(G)); return; }
+    if (sn === lastSnap && !wasPending) { set(K_PEND, "0"); return; }
     lastBeacon = sn;
     var body = JSON.stringify(payload("save"));
     try {
@@ -358,7 +382,7 @@
       logoutSnapshot = sansPlay(body.data);
       return api(body, { timeout: 25000 }).then(function (res) {
         if (!ownsSession()) return { ok: false, err: "session" };
-        if (res.ok) acknowledgeRanks(body.id, body.sum);
+        if (res.ok) acknowledgeRanks(body.id, res);
         if (res.rev != null) set(K_REV, String(Math.max(Number(get(K_REV)) || 0, Number(res.rev) || 0)));
         return res;
       });
@@ -435,7 +459,7 @@
     };
     lastSnap = sansPlay(snapshot());
     lastPush = Date.now();
-    if (get(K_PEND) === "1") push("boot"); else setStat("☁ 연결됨");
+    if (get(K_PEND) === "1" || get(K_RANK_PENDING + S.id)) push("boot"); else setStat("☁ 연결됨");
     setInterval(function () {                       // 20초마다 확인: 플레이 중에는 3분마다, 그 밖에 바뀐 게 있으면 바로
       if (kicked || inflight || loggingOut) return;
       if (!ownsSession()) { kick(); return; }
@@ -464,6 +488,7 @@
     canDev: function () { return isDev(); },
     url: url,
     test: testUrl,
+    connectionMessage: connectionMessage,
     setUrl: function (u) { set(K_URL, u); set(K_URLADM, "1"); },
     syncNow: function () { return S ? push("manual") : Promise.resolve(); },
     syncSoon: function (ms) { dirty(ms == null ? 1500 : ms); },
@@ -475,6 +500,9 @@
       if (kicked || !ownsSession()) return Promise.resolve({ ok: false, err: "session" });
       return authed("rank", { tab: tab }).then(function (res) {
         if (res.err === "session") kick();
+        if (unknownRankRequest(res)) {
+          return { ok: false, err: "rank_unavailable", msg: "서버가 랭킹을 지원하지 않아요. 관리자에게 Apps Script 업데이트를 요청해 주세요." };
+        }
         return res;
       });
     },
